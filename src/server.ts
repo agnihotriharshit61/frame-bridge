@@ -10,15 +10,16 @@ import { homedir } from "node:os";
 import { dirname, join, resolve, extname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bridge } from "./bridge.js";
+import { dataDir, loadLocalKey } from "./local-key.js";
 import { GUIDE, TOPICS, precheck } from "./guide.js";
 import { compareImages, decode, layersFor } from "./compare.js";
-import { zodToJsonSchema } from "zod-to-json-schema";
 import { resolveRead, resolveWrite } from "./paths.js";
+import { loadImages, saveUniqueAsset } from "./assets.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const HOME = homedir();
 // User data lives in ~/.frame-bridge so it survives npx cache clears and package updates.
-const DATA_DIR = join(HOME, ".frame-bridge");
+const DATA_DIR = dataDir;
 const LIB_DIR = join(DATA_DIR, "library");
 const PLUGIN_DIR = join(DATA_DIR, "plugin");
 
@@ -26,16 +27,21 @@ const PLUGIN_DIR = join(DATA_DIR, "plugin");
 // one place and get updates when the package updates. Older checkouts kept catalogs in ./library.
 function setupDataDir() {
   try {
-    mkdirSync(PLUGIN_DIR, { recursive: true });
+    mkdirSync(PLUGIN_DIR, { recursive: true, mode: 0o700 });
+    const channel = readFileSync(join(ROOT, "dist", "channel-browser.js"), "utf8");
+    const key = loadLocalKey();
     for (const f of ["manifest.json", "code.js", "ui.html"]) {
       const src = join(ROOT, "plugin", f), dst = join(PLUGIN_DIR, f);
-      const data = readFileSync(src);
-      if (!existsSync(dst) || !readFileSync(dst).equals(data)) writeFileSync(dst, data);
+      const data = f === "ui.html"
+        ? Buffer.from(readFileSync(src, "utf8").replace("/* FRAME_BRIDGE_CHANNEL */", () => channel)
+          .replace('"FRAME_BRIDGE_INSTALLATION_KEY"', JSON.stringify(key)))
+        : readFileSync(src);
+      if (!existsSync(dst) || !readFileSync(dst).equals(data)) writeFileSync(dst, data, { mode: 0o600 });
     }
     const oldLib = join(ROOT, "library");
     if (existsSync(oldLib) && !existsSync(LIB_DIR)) cpSync(oldLib, LIB_DIR, { recursive: true });
   } catch (e) {
-    process.stderr.write(`[frame-bridge] couldn't set up ${DATA_DIR}: ${e instanceof Error ? e.message : e}\n`);
+    throw new Error(`Could not set up Frame Bridge in ${DATA_DIR}`, { cause: e });
   }
 }
 setupDataDir();
@@ -73,7 +79,7 @@ const GROUPS: Record<string, string[]> = {
   motion: ["motion_context", "animate", "edit_keyframes", "copy_motion", "edit_motion_style", "set_timeline", "remove_motion"],
   library: ["catalog_library", "list_libraries", "search_library", "insert_library_component", "apply_library_style", "list_enabled_library_variables"],
 };
-const registered: Record<string, any> = {};
+const registered: Record<string, any> = Object.create(null);
 const tool: typeof server.tool = ((...args: any[]) => { const t = (server.tool as any)(...args); registered[args[0]] = t; return t; }) as any;
 const groupOn: Record<string, boolean> = {};
 function setGroup(g: string, on: boolean) {
@@ -90,17 +96,6 @@ async function run(fn: () => Promise<unknown>) {
 }
 
 const MIME: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
-
-// Turn {name: path | url | data-uri} into {name: base64}
-async function loadImages(images: Record<string, string> | undefined, baseDir: string) {
-  const out: Record<string, string> = {};
-  for (const [k, ref] of Object.entries(images ?? {})) {
-    if (ref.startsWith("data:")) out[k] = ref.slice(ref.indexOf(",") + 1);
-    else if (/^https?:\/\//.test(ref)) out[k] = Buffer.from(await (await fetch(ref)).arrayBuffer()).toString("base64");
-    else out[k] = (await readFile(abs(ref, baseDir))).toString("base64");
-  }
-  return out;
-}
 
 const color = z.union([z.string(), z.object({ r: z.number(), g: z.number(), b: z.number(), a: z.number().optional() })]);
 const paint = z.object({
@@ -178,7 +173,7 @@ lines [strings] for exact line breaks, singleLine: true (auto width, anchored by
 Image paint {type:"IMAGE", image:"<key>"} + images map. motion on any layer below the top frame: {preset|tracks|style, delay} (as in animate; motionStagger staggers them). More: guide('build_tree').`;
 
 tool("build_tree", `Build a whole design in ONE call from a node tree. ${treeDoc}`, {
-  tree: z.any(), images: z.record(z.string()).optional().describe("image key → file path, URL or data URI"),
+  tree: z.any(), images: z.record(z.string(), z.string()).optional().describe("image key → file path, URL or data URI"),
   parentId: z.string().optional(), x: z.number().optional(), y: z.number().optional(), focus: z.boolean().optional(),
   motionStagger: z.number().optional().describe("Seconds between layers that have motion"),
 }, async ({ tree, images, parentId, x, y, focus, motionStagger }) =>
@@ -194,7 +189,7 @@ tool("build_from_file", "Build a design from a spec JSON on this computer ({tree
 }));
 
 tool("update_node", "Change any properties of a layer in one call: the build_tree node props (layout with mode 'none' removes it, sizing, fills, text…) plus visible, locked, parentId, index.", {
-  nodeId: z.string(), props: z.record(z.any()), images: z.record(z.string()).optional(),
+  nodeId: z.string(), props: z.record(z.string(), z.any()), images: z.record(z.string(), z.string()).optional(),
 }, async ({ nodeId, props, images }) => run(async () => bridge.send("update_node", { nodeId, props, images: await loadImages(images, ROOT) })));
 
 tool("auto_layout", "Like Shift+A: wrap layers in a new auto layout frame (keeps their order and spacing), or add auto layout to a single frame in place.", {
@@ -261,8 +256,8 @@ tool("select", "Select layers and optionally zoom to them.", { ids: z.array(z.st
 
 // ---------- batch ----------
 tool("update_nodes", "Edit many layers in one call. Each edit takes the same props as update_node (position, size, fills, text, auto layout…). Keeps going past errors and reports each.", {
-  edits: z.array(z.object({ nodeId: z.string(), props: z.record(z.any()) })),
-  images: z.record(z.string()).optional(),
+  edits: z.array(z.object({ nodeId: z.string(), props: z.record(z.string(), z.any()) })),
+  images: z.record(z.string(), z.string()).optional(),
 }, async ({ edits, images }) => run(async () => bridge.send("update_nodes", { edits, images: await loadImages(images, ROOT) }, 300000)));
 
 tool("replace_text", "Find and replace text across the current page or inside a layer. Keeps mixed styling. Use dryRun to preview.", {
@@ -277,8 +272,8 @@ tool("list_components", "Components and component sets in this file (all pages b
 
 tool("create_instance", "Insert an instance of a local component by id or name; pick a variant and set properties (text, boolean, variant) in the same call.", {
   componentId: z.string().optional(), name: z.string().optional(),
-  variant: z.record(z.string()).optional().describe('For a component set, e.g. {"Size":"Large"}'),
-  properties: z.record(z.any()).optional().describe('Component properties by name, e.g. {"Label":"Buy now","Icon":true}'),
+  variant: z.record(z.string(), z.string()).optional().describe('For a component set, e.g. {"Size":"Large"}'),
+  properties: z.record(z.string(), z.any()).optional().describe('Component properties by name, e.g. {"Label":"Buy now","Icon":true}'),
   parentId: z.string().optional(), index: z.number().optional(), x: z.number().optional(), y: z.number().optional(),
   layerName: z.string().optional().describe("Layer name for the new instance"), sizing: z.any().optional(),
 }, async (a) => run(() => bridge.send("create_instance", a)));
@@ -288,8 +283,8 @@ tool("create_components", "Turn layers into components, or combine them into one
 }, async (a) => run(() => bridge.send("create_components", a)));
 
 tool("set_instance_props", "On one or many instances: set component properties (variant, text, boolean, instance swap; names without the #id suffix) and/or swap to another component.", {
-  ids: z.array(z.string()), properties: z.record(z.any()).optional(),
-  swapTo: z.object({ componentId: z.string().optional(), name: z.string().optional(), variant: z.record(z.string()).optional() }).optional(),
+  ids: z.array(z.string()), properties: z.record(z.string(), z.any()).optional(),
+  swapTo: z.object({ componentId: z.string().optional(), name: z.string().optional(), variant: z.record(z.string(), z.string()).optional() }).optional(),
 }, async (a) => run(() => bridge.send("set_instance_props", a)));
 
 tool("get_instance", "An instance's main component, property values and which layers are overridden.", { id: z.string() }, async (a) =>
@@ -318,7 +313,7 @@ tool("apply_style", "Apply a local style (by id or exact name) to layers.", {
 
 tool("create_variables", "Create variables in a collection (made if missing), with values per mode. Colours as hex; '→ other/name' makes an alias.", {
   collection: z.string(), modes: z.array(z.string()).optional().describe("Mode names, e.g. ['Light','Dark']"),
-  variables: z.array(z.object({ name: z.string(), type: z.enum(["COLOR", "FLOAT", "STRING", "BOOLEAN"]).optional(), value: z.any().optional(), values: z.record(z.any()).optional() })),
+  variables: z.array(z.object({ name: z.string(), type: z.enum(["COLOR", "FLOAT", "STRING", "BOOLEAN"]).optional(), value: z.any().optional(), values: z.record(z.string(), z.any()).optional() })),
 }, async (a) => run(() => bridge.send("create_variables", a)));
 
 tool("bind_variable", "Bind a local variable (id or name) to layers: field 'fill' / 'stroke' for colours, or a number field like itemSpacing, paddingLeft, cornerRadius, width, height, opacity, fontSize.", {
@@ -378,8 +373,7 @@ tool("export_assets", "Save image fills (by imageHash from design_context, origi
   for (const r of res) {
     if (r.error) { saved.push(r); continue; }
     const buf = Buffer.from(r.base64, "base64");
-    const file = join(dir, `${safe(r.name)}.${sniff(buf)}`);
-    await writeFile(file, buf);
+    const file = await saveUniqueAsset(dir, safe(r.name), sniff(buf), buf);
     saved.push({ file, bytes: buf.length });
   }
   return saved;
@@ -387,7 +381,7 @@ tool("export_assets", "Save image fills (by imageHash from design_context, origi
 
 // ---------- FigJam ----------
 tool("figjam_board", "FigJam only: build a board in one call. items [{ref, type: sticky|shape|text|section, text, color (yellow, blue, green, pink, violet, orange, red, teal, gray or hex), shape (ROUNDED_RECTANGLE, ELLIPSE, DIAMOND, ENG_DATABASE…), x, y, width, height, wide, author}] (items on a section go inside it) (no x/y = grid), connections [{from, to (refs or ids), label, line: elbowed|straight|curved, arrow, both, dashed, color}].", {
-  items: z.array(z.record(z.any())), connections: z.array(z.record(z.any())).optional(),
+  items: z.array(z.record(z.string(), z.any())), connections: z.array(z.record(z.string(), z.any())).optional(),
   x: z.number().optional(), y: z.number().optional(), columns: z.number().optional(), gap: z.number().optional(), cell: z.number().optional(), focus: z.boolean().optional(),
 }, async (a) => run(() => bridge.send("figjam_board", a, 300000)));
 
@@ -401,7 +395,7 @@ preset: fadeIn, fadeOut, slideUp, slideDown, slideLeft, slideRight, scaleIn, pop
 Fields: OPACITY, TRANSLATION_X/Y (px, added to position), TRANSLATION_XY {x,y}, ROTATION (deg), SCALE_X/Y, SCALE_XY {x,y} (multipliers), WIDTH, HEIGHT, CORNER_RADIUS, STROKE_WEIGHT, STACK_SPACING, PATH_TRIM_START/END, fills.0 / strokes.0 ("#hex"), effects.0.RADIUS.
 ease: EASE_OUT, EASE_IN, EASE_IN_AND_OUT, LINEAR, GENTLE, QUICK, BOUNCY, SLOW, HOLD, "spring:0.3", {bezier:[x1,y1,x2,y2]}. style: Figma style by id (Opacity, Position, Scale, Rotation, Size, Path, TextStagger) or {name, props}.
 stagger (s) offsets each item; the timeline is extended to fit. More: guide('motion').`, {
-  items: z.array(z.record(z.any())), stagger: z.number().optional(), duration: z.number().optional(),
+  items: z.array(z.record(z.string(), z.any())), stagger: z.number().optional(), duration: z.number().optional(),
   distance: z.number().optional(), ease: z.any().optional(), extendTimeline: z.boolean().optional(),
 }, async (a) => run(() => bridge.send("animate", a, 120000)));
 
@@ -409,7 +403,7 @@ tool("edit_keyframes", `Figma Motion: change existing keyframes without rewritin
 Pick a keyframe by its time in seconds (at: 0.5) or by position ({index: 0}, {index: -1} = last). remove: [0.5]; move: [{at:0.5, to:0.8}]; set: [{at:0.5, v:120}]; ease: [{at:0.8, ease:"spring:0.4"}];
 shift: +0.2 moves every keyframe later (negative = earlier); scale: 2 makes the track twice as slow (from its first keyframe); add: [{t, v, ease}] adds or replaces the keyframe at t (also creates a new track).
 Fields as in animate (OPACITY, TRANSLATION_Y, fills.0, effects.0.RADIUS…). Read times first with motion_context({keyframes:true}).`, {
-  edits: z.array(z.record(z.any())), extendTimeline: z.boolean().optional(),
+  edits: z.array(z.record(z.string(), z.any())), extendTimeline: z.boolean().optional(),
 }, async (a) => run(() => bridge.send("edit_keyframes", a)));
 
 tool("copy_motion", "Figma Motion: copy one layer's keyframes and animation styles onto other layers. delay shifts the copy; stagger adds that much more per target; fields limits which tracks; styles: false skips styles; replace: true clears the targets' motion first.", {
@@ -419,7 +413,7 @@ tool("copy_motion", "Figma Motion: copy one layer's keyframes and animation styl
 
 tool("edit_motion_style", "Figma Motion: change an animation style already on a layer (by its applied id or style name, e.g. TextStagger): duration, delay (start time), shift (move by seconds) and props (merged with the current ones).", {
   nodeId: z.string(), id: z.string().optional(), style: z.string().optional(), duration: z.number().optional(), delay: z.number().optional(),
-  shift: z.number().optional(), props: z.record(z.any()).optional(),
+  shift: z.number().optional(), props: z.record(z.string(), z.any()).optional(),
 }, async (a) => run(() => bridge.send("edit_motion_style", a)));
 
 tool("set_timeline", "Figma Motion: set the length (seconds) of the timeline that a layer's top-level frame owns. Shortening can cut off animation.", {
@@ -435,7 +429,7 @@ tool("execute_code", `Run JavaScript in the plugin with the full Figma Plugin AP
 In scope: figma, console/log (captured), params (args). Layers in the result come back as {id,name,type,x,y,width,height}.
 Load fonts (await figma.loadFontAsync) before editing text. Only affects the open Figma file.`, {
   code: z.string().optional(), codePath: z.string().optional().describe(".js file on this computer to run instead"),
-  args: z.record(z.any()).optional(), timeoutMs: z.number().optional(),
+  args: z.record(z.string(), z.any()).optional(), timeoutMs: z.number().optional(),
   force: z.boolean().optional().describe("Skip the API-misuse checks (syntax is always checked)"),
 }, async ({ code, codePath, args, timeoutMs, force }) => run(async () => {
   const src = code ?? (codePath ? await readFile(abs(codePath), "utf8") : null);
@@ -499,7 +493,7 @@ tool("search_library", "Search saved library catalogs (no Figma call). Returns k
 
 tool("insert_library_component", "Insert a published library component, or a chosen variant of a component set, by key.", {
   key: z.string(), kind: z.enum(["component", "componentSet"]).optional(),
-  variant: z.record(z.string()).optional().describe('e.g. {"Size":"Large"}'),
+  variant: z.record(z.string(), z.string()).optional().describe('e.g. {"Size":"Large"}'),
   parentId: z.string().optional(), x: z.number().optional(), y: z.number().optional(), name: z.string().optional(),
 }, async (a) => run(() => bridge.send("insert_library_component", a)));
 
@@ -513,7 +507,7 @@ tool("list_enabled_library_variables", "Variables from libraries enabled in the 
 // ---------- tool sets ----------
 tool("tools", `Use the extra tools (off by default to save context). Groups: ${Object.entries(GROUPS).map(([g, t]) => `${g} (${t.join(", ")})`).join("; ")}.
 describe: a group or tool name → its arguments. call + args: run any extra tool directly, e.g. {call:"figjam_board", args:{items:[...]}}. enable/disable: show groups as real tools (only in clients that refresh their tool list).`, {
-  describe: z.string().optional(), call: z.string().optional(), args: z.record(z.any()).optional(),
+  describe: z.string().optional(), call: z.string().optional(), args: z.record(z.string(), z.any()).optional(),
   enable: z.array(z.string()).optional(), disable: z.array(z.string()).optional(),
 }, async ({ describe, call, args, enable, disable }, extra) => {
   try {
@@ -529,13 +523,11 @@ describe: a group or tool name → its arguments. call + args: run any extra too
       return await (t.handler as any)(parsed, extra);
     }
     if (describe) {
-      const names = GROUPS[describe] ?? (registered[describe] ? [describe] : null);
+      const names = Object.hasOwn(GROUPS, describe) ? GROUPS[describe] : (registered[describe] ? [describe] : null);
       if (!names) throw new Error(`Unknown group or tool "${describe}". Groups: ${Object.keys(GROUPS).join(", ")}`);
       return text(names.map((n) => {
         const t = registered[n];
-        // Tools with no arguments get a zod-mini schema from the SDK, which zodToJsonSchema can't read.
-        const zs: any = t.inputSchema;
-        const js: any = zs && zs._def ? zodToJsonSchema(zs, { target: "openApi3", $refStrategy: "none" }) : {};
+        const js = z.toJSONSchema(t.inputSchema ?? z.object({}), { io: "input" });
         const req = new Set(js.required ?? []);
         const argsOut: Record<string, unknown> = {};
         for (const [k, v] of Object.entries<any>(js.properties ?? {})) {
@@ -545,7 +537,7 @@ describe: a group or tool name → its arguments. call + args: run any extra too
         return { tool: n, description: t.description, args: argsOut };
       }));
     }
-    const bad = [...(enable ?? []), ...(disable ?? [])].filter((g) => !(g in GROUPS) && g !== "all");
+    const bad = [...(enable ?? []), ...(disable ?? [])].filter((g) => !Object.hasOwn(GROUPS, g) && g !== "all");
     if (bad.length) throw new Error(`Unknown group: ${bad.join(", ")}. Groups: ${Object.keys(GROUPS).join(", ")}, all`);
     const expand = (l?: string[]) => (l ?? []).flatMap((g) => (g === "all" ? Object.keys(GROUPS) : [g]));
     for (const g of expand(enable)) setGroup(g, true);

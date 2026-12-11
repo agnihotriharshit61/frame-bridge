@@ -33,6 +33,7 @@
     "plugin/manifest.json",
     "plugin/code.js",
     "plugin/ui.html",
+    "THIRD_PARTY_NOTICES.md",
     "README.md",
     "LICENSE"
   ],
@@ -40,17 +41,21 @@
     "node": ">=18"
   },
   "scripts": {
-    "start": "bun run src/server.ts",
+    "start": "bun run build:channel && bun run src/server.ts",
     "build:plugin": "node scripts/build-plugin.mjs",
-    "build": "node scripts/build-plugin.mjs && bun build src/server.ts --target=node --outfile dist/server.js",
+    "build:channel": "bun build plugin/channel-browser.js --target=browser --format=iife --outfile dist/channel-browser.js",
+    "build": "node scripts/build-plugin.mjs && bun run build:channel && bun build src/server.ts --target=node --outfile dist/server.js",
     "check": "tsc --noEmit",
-    "test": "node --experimental-strip-types --no-warnings --test src/paths.test.ts",
+    "test": "node --experimental-strip-types --no-warnings --test src/*.test.ts",
+    "test:integration": "node --test test/bridge.test.mjs",
     "prepublishOnly": "npm run build",
     "prepack": "npm run build",
     "pack:mcpb": "npx -y @anthropic-ai/mcpb pack mcpb frame-bridge.mcpb"
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
+    "@noble/ciphers": "2.5.0",
+    "@noble/hashes": "2.5.0",
     "@types/node": "^22.0.0",
     "@types/pngjs": "^6.0.5",
     "@types/ws": "^8.5.12",
@@ -58,7 +63,6 @@
     "pngjs": "^7.0.0",
     "typescript": "^5.6.0",
     "ws": "^8.18.0",
-    "zod": "^3.24.0",
-    "zod-to-json-schema": "^3.24.0"
+    "zod": "^4.6.6"
   }
 }

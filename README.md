@@ -19,12 +19,27 @@ A local bridge between Claude (or any MCP client) and Figma. It runs on your mac
 - **Visual comparison.** `compare_visual` checks a frame against a reference image or another frame and points to the layers that differ.
 - **Library components.** Catalog a library once, then search it and insert components, variants and styles into any file.
 - **Several files at once.** Every file with the plugin open shows up. Click into a plugin window to make that file active.
-- **Secure by default.** The link listens on 127.0.0.1 only, rejects web pages, and needs a one-time pairing code shown inside Figma.
-- **Nothing leaves your machine.** There's no analytics, and the plugin can only reach localhost.
+- **Secure by default.** The link listens on 127.0.0.1 only and authenticates and encrypts the local connection. A code shown in Figma confirms the first pairing.
+- **Local connection.** There is no analytics, and the plugin can only reach localhost. The MCP server can fetch image URLs you explicitly supply.
+
+## Codex setup for this local build
+
+To register a source checkout, build it with Bun and Node.js 22:
+
+```sh
+bun install --frozen-lockfile
+bun run build
+node dist/server.js plugin
+codex mcp add frame-bridge -- "$(command -v node)" "$PWD/dist/server.js"
+```
+
+Restart Codex. Open a Figma Design draft you can edit in Figma desktop, then import the manifest printed by the `plugin` command via **Plugins → Development → Import plugin from manifest…**. Run **Frame Bridge** from that menu, ask Codex to call Frame Bridge's `status`, and pair using the code shown in the plugin. Verify by asking for the current selection. This uses Figma's local Plugin API and respects the open file's Figma permissions.
+
+The generated plugin is for local development. It contains a machine-local channel key, so keep `~/.frame-bridge` private and distribute the source checkout instead of the generated plugin. Existing upstream installs must reopen the generated plugin and pair once after upgrading. The npm and MCPB commands below install the published build.
 
 ## Setup
 
-You need [Node.js](https://nodejs.org) 18 or newer and the Figma desktop app (or Figma in the browser).
+You need [Node.js](https://nodejs.org) 18 or newer and the Figma desktop app to import the development plugin.
 
 ### 1. Add Frame Bridge to your MCP client
 
@@ -50,6 +65,12 @@ On Windows, use `claude mcp add frame-bridge -- cmd /c npx -y figma-frame-bridge
 
 **Cursor.** Add the same `mcpServers` entry as Claude Desktop to `~/.cursor/mcp.json` (or `.cursor/mcp.json` in a project).
 
+**Codex (published package).**
+
+```sh
+codex mcp add frame-bridge -- npx -y figma-frame-bridge
+```
+
 Restart the client after adding it.
 
 ### 2. Import the Figma plugin (once)
@@ -59,7 +80,7 @@ When Frame Bridge first starts, it puts the Figma plugin in a folder in your hom
 - macOS / Linux: `~/.frame-bridge/plugin/manifest.json`
 - Windows: `%USERPROFILE%\.frame-bridge\plugin\manifest.json`
 
-Run `npx -y figma-frame-bridge plugin` to print the exact path. In Figma, go to **Plugins → Development → Import plugin from manifest…** and pick that `manifest.json`. The folder is updated whenever Frame Bridge updates, so you only import it once.
+Run `npx -y figma-frame-bridge plugin` to print the exact path. In Figma, go to **Plugins → Development → Import plugin from manifest…** and pick that `manifest.json`. The folder is updated when Frame Bridge starts, so you only import it once. On macOS, use **Cmd+Shift+G** in the file picker to navigate to the hidden folder. Open an editable Figma draft before importing.
 
 ### 3. Run the plugin and pair
 
@@ -88,6 +109,8 @@ There's no server to start and no channel to join. The link opens the first time
 | Help | `guide` |
 | Libraries | `catalog_library`, `list_libraries`, `search_library`, `insert_library_component`, `apply_library_style`, `list_enabled_library_variables` |
 
+Image imports accept local files, data URIs, and HTTP(S) URLs. Each command allows up to 64 MiB of image data and gives network downloads a shared 30-second deadline. When exported assets share a name, the server adds numeric suffixes and returns the actual output paths.
+
 ### Core and extra tools
 
 To keep Claude's context small, only the core tools are on at start (link, read, build and edit, local instances, design to code, code, compare, undo, guide). The other groups switch on when needed:
@@ -113,7 +136,7 @@ To show groups as real tools from the start, set `FRAME_BRIDGE_TOOLS` to a list 
 
 **The plugin says "Not connected yet".** That's normal until Claude uses Figma in a chat. Ask Claude something about the file (or paste the plugin's copied prompt). If it stays that way, check that Frame Bridge is listed in your client's MCP servers or extensions, and that the plugin window is open in the file.
 
-**The plugin asks for a pairing code.** Give Claude the code shown in the plugin (`pair ABC-DEF`). If pairing keeps failing, press **Unpair this computer** in the plugin and pair again. To reset pairing completely, delete `~/.frame-bridge/secret.json` and restart your client.
+**The plugin asks for a pairing code.** Give Claude the code shown in the plugin (`pair ABC-DEF`). If pairing keeps failing, press **Unpair this computer** in the plugin and pair again. To reset pairing completely, close the plugin, stop all local Frame Bridge processes, remove `~/.frame-bridge/channel-key`, then restart Frame Bridge and reopen the generated plugin.
 
 **Claude says all ports are busy.** Frame Bridge uses ports 3055–3058 on 127.0.0.1. Another program, or several MCP clients using Figma at once, can take them. Close the other clients, or quit the program using those ports.
 
@@ -128,11 +151,12 @@ bun install
 bun run check   # typecheck
 bun test        # tests
 bun run build   # plugin/code.js and dist/server.js
+npm run test:integration  # Pairing and tool routing with a local plugin fixture
 bun run start   # run the server from source
 ```
 
-- Plugin sources live in `plugin/src/`. `bun run build:plugin` rebuilds `plugin/code.js`. `plugin/ui.html` is loaded as is.
-- To run your checkout in a client, point it at `node /path/to/frame-bridge/dist/server.js` (after `bun run build`) or `bun run /path/to/frame-bridge/src/server.ts`.
+- Plugin sources live in `plugin/src/`. `bun run build:plugin` rebuilds `plugin/code.js`. `plugin/ui.html` is a template into which the server inserts the local channel implementation and installation key.
+- To run your checkout in a client, point it at `node /path/to/frame-bridge/dist/server.js` (after `bun run build`) or run `bun run start` from this checkout.
 - `bun run pack:mcpb` builds the Claude Desktop extension from `mcpb/`. Keep its version in step with `package.json`.
 - Library catalogs (`catalog_library`) are saved in `~/.frame-bridge/library/`.
 
