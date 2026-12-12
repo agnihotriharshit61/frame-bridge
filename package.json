@@ -1,6 +1,6 @@
 {
   "name": "figma-frame-bridge",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "mcpName": "io.github.agnihotriharshit61/frame-bridge",
   "description": "Local, unlimited bridge between Claude (MCP) and Figma: build whole designs in one call, run plugin-API code, use library components.",
   "keywords": [

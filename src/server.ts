@@ -56,7 +56,7 @@ const abs = (p: string, base = ROOT) => resolveRead(p, base, HOME);
 const absOut = (p: string, base = ROOT) => resolveWrite(p, base, HOME);
 
 const server = new McpServer(
-  { name: "frame-bridge", version: "0.2.1" },
+  { name: "frame-bridge", version: "0.3.0" },
   {
     instructions: `Frame Bridge drives Figma through a local plugin, with no rate limits.
 - No setup calls needed: the link starts on the first command. If a tool says the plugin isn't paired, ask the user for the code shown in the plugin window and call pair.

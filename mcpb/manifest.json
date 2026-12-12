@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "figma-frame-bridge",
   "display_name": "Frame Bridge",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Local, unlimited bridge between Claude and Figma: build whole designs in one call, run plugin-API code, use library components.",
   "long_description": "Frame Bridge connects Claude to Figma through a local plugin, with no rate limits. It builds whole designs from a layer tree in one call, runs any Figma Plugin API code, edits auto layout, components, styles and variables, gives design-to-code context, compares frames against reference images, and makes FigJam boards. Everything stays on your computer.\n\nAfter installing, import the Figma plugin once (Plugins → Development → Import plugin from manifest…) from ~/.frame-bridge/plugin/manifest.json, which Frame Bridge creates on first start. Needs Node.js 18+ (the extension runs `npx -y figma-frame-bridge`).",
   "author": {
@@ -24,7 +24,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "figma-frame-bridge@0.2.1"
+        "figma-frame-bridge@0.3.0"
       ],
       "env": {
         "FRAME_BRIDGE_TOOLS": "${user_config.tool_groups}"

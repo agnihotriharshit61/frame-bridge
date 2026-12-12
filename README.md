@@ -22,21 +22,6 @@ A local bridge between Claude (or any MCP client) and Figma. It runs on your mac
 - **Secure by default.** The link listens on 127.0.0.1 only and authenticates and encrypts the local connection. A code shown in Figma confirms the first pairing.
 - **Local connection.** There is no analytics, and the plugin can only reach localhost. The MCP server can fetch image URLs you explicitly supply.
 
-## Codex setup for this local build
-
-To register a source checkout, build it with Bun and Node.js 22:
-
-```sh
-bun install --frozen-lockfile
-bun run build
-node dist/server.js plugin
-codex mcp add frame-bridge -- "$(command -v node)" "$PWD/dist/server.js"
-```
-
-Restart Codex. Open a Figma Design draft you can edit in Figma desktop, then import the manifest printed by the `plugin` command via **Plugins → Development → Import plugin from manifest…**. Run **Frame Bridge** from that menu, ask Codex to call Frame Bridge's `status`, and pair using the code shown in the plugin. Verify by asking for the current selection. This uses Figma's local Plugin API and respects the open file's Figma permissions.
-
-The generated plugin is for local development. It contains a machine-local channel key, so keep `~/.frame-bridge` private and distribute the source checkout instead of the generated plugin. Existing upstream installs must reopen the generated plugin and pair once after upgrading. The npm and MCPB commands below install the published build.
-
 ## Setup
 
 You need [Node.js](https://nodejs.org) 18 or newer and the Figma desktop app to import the development plugin.
@@ -134,6 +119,8 @@ To show groups as real tools from the start, set `FRAME_BRIDGE_TOOLS` to a list 
 
 ## Troubleshooting
 
+**Upgrading from 0.2.x.** 0.3.0 encrypts the link with a key on your computer, so older plugin windows can't connect. Restart your MCP client, close and reopen the Frame Bridge plugin in Figma, and pair once more.
+
 **The plugin says "Not connected yet".** That's normal until Claude uses Figma in a chat. Ask Claude something about the file (or paste the plugin's copied prompt). If it stays that way, check that Frame Bridge is listed in your client's MCP servers or extensions, and that the plugin window is open in the file.
 
 **The plugin asks for a pairing code.** Give Claude the code shown in the plugin (`pair ABC-DEF`). If pairing keeps failing, press **Unpair this computer** in the plugin and pair again. To reset pairing completely, close the plugin, stop all local Frame Bridge processes, remove `~/.frame-bridge/channel-key`, then restart Frame Bridge and reopen the generated plugin.
@@ -159,6 +146,21 @@ bun run start   # run the server from source
 - To run your checkout in a client, point it at `node /path/to/frame-bridge/dist/server.js` (after `bun run build`) or run `bun run start` from this checkout.
 - `bun run pack:mcpb` builds the Claude Desktop extension from `mcpb/`. Keep its version in step with `package.json`.
 - Library catalogs (`catalog_library`) are saved in `~/.frame-bridge/library/`.
+
+### Running a source checkout in Codex
+
+To register a source checkout, build it with Bun and Node.js 22:
+
+```sh
+bun install --frozen-lockfile
+bun run build
+node dist/server.js plugin
+codex mcp add frame-bridge -- "$(command -v node)" "$PWD/dist/server.js"
+```
+
+Restart Codex. Open a Figma Design draft you can edit in Figma desktop, then import the manifest printed by the `plugin` command via **Plugins → Development → Import plugin from manifest…**. Run **Frame Bridge** from that menu, ask Codex to call Frame Bridge's `status`, and pair using the code shown in the plugin. Verify by asking for the current selection. This uses Figma's local Plugin API and respects the open file's Figma permissions.
+
+The generated plugin is for local development. It contains a machine-local channel key, so keep `~/.frame-bridge` private and distribute the source checkout instead of the generated plugin.
 
 ## License
 
