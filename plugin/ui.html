@@ -36,16 +36,16 @@
   <div id="file" class="file"></div>
 
   <div id="pair" class="card hidden">
-    <div class="muted">Pair once — tell Claude this code:</div>
+    <div class="muted">Pair once — tell your MCP client this code:</div>
     <div id="code" class="code"></div>
-    <div class="muted">Claude can't control this file until it's paired. Or paste this into Claude:</div>
+    <div class="muted">Your MCP client can't control this file until it's paired. Or paste this into your MCP client:</div>
     <div class="prompt"><span id="pairPrompt"></span><button class="copy" data-for="pairPrompt">Copy</button></div>
   </div>
 
   <div id="info" class="card">
     <div id="msg" class="muted"></div>
     <div id="idle" class="hidden">
-      <div class="muted">Claude connects the first time it uses Figma. To connect now, paste this into Claude:</div>
+      <div class="muted">Your MCP client connects the first time it uses Figma. To connect now, paste this into your MCP client:</div>
       <div class="prompt"><span id="idlePrompt">Connect to my Figma file with Frame Bridge.</span><button class="copy" data-for="idlePrompt">Copy</button></div>
     </div>
   </div>
@@ -53,8 +53,10 @@
   <button id="forget" class="hidden">Unpair this computer</button>
 
 <script>
+  /* FRAME_BRIDGE_CHANNEL */
+  var installationKey = "FRAME_BRIDGE_INSTALLATION_KEY";
   var PORTS = [3055, 3056, 3057, 3058];
-  var state = { token: null, file: null, sockets: {}, paired: {}, owner: {}, started: false };
+  var state = { token: null, file: null, sockets: {}, paired: {}, owner: new Map(), started: false };
 
   // Short code without look-alike characters
   var ALPHA = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -74,9 +76,9 @@
     $("file").textContent = state.file ? state.file.name + " · " + state.file.page : "";
     $("forget").classList.toggle("hidden", !state.token);
     if (paired.length) {
-      $("dot").className = "dot ok"; $("title").textContent = "Connected to Claude";
+      $("dot").className = "dot ok"; $("title").textContent = "Connected";
       $("pair").classList.add("hidden"); $("info").classList.remove("hidden");
-      $("msg").textContent = "Claude can work in this file. Keep this window open.";
+      $("msg").textContent = "Your MCP client can work in this file. Keep this window open.";
       $("msg").classList.remove("hidden"); $("idle").classList.add("hidden");
     } else if (unpaired.length) {
       $("dot").className = "dot wait"; $("title").textContent = "Needs pairing";
@@ -90,11 +92,11 @@
     }
   }
 
-  function send(port, obj) {
-    var ws = state.sockets[port];
-    if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+  function sendAll(obj) {
+    Object.keys(state.sockets).forEach(function (p) {
+      if (state.paired[p]) state.sockets[p].sendSecure(obj);
+    });
   }
-  function sendAll(obj) { Object.keys(state.sockets).forEach(function (p) { send(p, obj); }); }
 
   function connect(port) {
     var cur = state.sockets[port];
@@ -102,31 +104,60 @@
     var ws;
     try { ws = new WebSocket("ws://localhost:" + port); } catch (e) { return; }
     state.sockets[port] = ws;
-    ws.onopen = function () {
-      ws.send(JSON.stringify({ type: "hello", token: state.token, pairCode: state.token ? null : pairCode, file: state.file, version: 1 }));
+    ws.binaryType = "arraybuffer";
+    var channel;
+    var phase = "challenge";
+    var incoming = Promise.resolve();
+    var outgoing = Promise.resolve();
+    var handshakeTimer = setTimeout(function () { ws.close(); }, 8000);
+    ws.sendSecure = function (message) {
+      outgoing = outgoing.then(async function () {
+        if (ws.readyState === WebSocket.OPEN) ws.send(await channel.seal(message));
+      }).catch(function () { ws.close(); });
+      return outgoing;
     };
     ws.onmessage = function (ev) {
-      var m; try { m = JSON.parse(ev.data); } catch (e) { return; }
-      if (m.type === "welcome") {
-        state.paired[port] = !!m.paired;
-        if (!m.paired && state.token) {
-          // Stored token no longer valid (secret reset): fall back to pairing
-          state.token = null; parent.postMessage({ pluginMessage: { type: "forget-token" } }, "*");
-          ws.close(); return;
+      incoming = incoming.then(async function () {
+        if (state.sockets[port] !== ws || ws.readyState !== WebSocket.OPEN) return;
+        if (!(ev.data instanceof ArrayBuffer)) throw new Error("Invalid bridge message");
+        if (phase === "challenge") {
+          var clientNonce = crypto.getRandomValues(new Uint8Array(16));
+          channel = await createFrameBridgeChannel(installationKey, new Uint8Array(ev.data), clientNonce);
+          phase = "ready";
+          ws.send(clientNonce);
+          return;
         }
-        render();
-      } else if (m.type === "paired") {
-        state.token = m.token; state.paired[port] = true;
-        parent.postMessage({ pluginMessage: { type: "save-token", token: m.token } }, "*");
-        // Other open links (other Claude apps) can now use the token too
-        Object.keys(state.sockets).forEach(function (p) { if (p != port) { try { state.sockets[p].close(); } catch (e) {} } });
-        render();
-      } else if (m.type === "cmd") {
-        state.owner[m.id] = port;
-        parent.postMessage({ pluginMessage: { type: "cmd", id: m.id, cmd: m.cmd, params: m.params } }, "*");
-      }
+        var m = await channel.open(ev.data);
+        if (!m || typeof m !== "object") throw new Error("Invalid bridge message");
+        if (phase === "ready") {
+          if (m.type !== "ready") throw new Error("Bridge did not authenticate");
+          phase = "welcome";
+          await ws.sendSecure({ type: "hello", token: state.token, pairCode: pairCode, file: state.file });
+        } else if (phase === "welcome" && m.type === "welcome") {
+          clearTimeout(handshakeTimer);
+          phase = "connected";
+          state.paired[port] = m.paired === true;
+          render();
+        } else if (phase === "connected" && m.type === "paired" && state.paired[port] === false) {
+          state.token = m.token;
+          state.paired[port] = true;
+          parent.postMessage({ pluginMessage: { type: "save-token", token: m.token } }, "*");
+          Object.keys(state.sockets).forEach(function (p) {
+            if (p != port) state.sockets[p].close();
+          });
+          render();
+        } else if (phase === "connected" && state.paired[port] && m.type === "cmd") {
+          state.owner.set(m.id, ws);
+          parent.postMessage({ pluginMessage: { type: "cmd", id: m.id, cmd: m.cmd, params: m.params } }, "*");
+        }
+      }).catch(function () { ws.close(); });
     };
-    ws.onclose = function () { delete state.paired[port]; render(); };
+    ws.onclose = function () {
+      clearTimeout(handshakeTimer);
+      if (state.sockets[port] === ws) delete state.paired[port];
+      state.owner.forEach(function (owner, id) { if (owner === ws) state.owner.delete(id); });
+      render();
+    };
     ws.onerror = function () {};
   }
 
@@ -134,22 +165,29 @@
 
   // Messages from the plugin main thread
   window.onmessage = function (ev) {
+    var figmaTop = ev.source === top && (ev.origin === "https://www.figma.com" || ev.origin === "https://figma.com");
+    if (ev.source !== parent && !figmaTop) return;
     var m = ev.data && ev.data.pluginMessage;
     if (!m) return;
     if (m.type === "init") {
+      if (!globalThis.crypto?.getRandomValues || !/^[0-9a-f]{64}$/.test(installationKey)) {
+        $("title").textContent = "Frame Bridge setup required";
+        $("msg").textContent = "Import the generated manifest from the local Frame Bridge server.";
+        return;
+      }
       state.token = m.token; state.file = m.file; render();
       if (!state.started) { state.started = true; tick(); setInterval(tick, 2000); }
     } else if (m.type === "file") {
       state.file = m.file; render(); sendAll({ type: "file", file: m.file });
     } else if (m.type === "res" || m.type === "progress") {
-      var port = state.owner[m.id];
-      if (port === undefined) return;
-      if (m.type === "res") delete state.owner[m.id];
-      send(port, m);
+      var ws = state.owner.get(m.id);
+      if (!ws) return;
+      if (m.type === "res") state.owner.delete(m.id);
+      ws.sendSecure(m);
     }
   };
 
-  // Clicking into this plugin window makes this file the one Claude works on
+  // Clicking into this plugin window makes this file the one Codex works on
   window.addEventListener("focus", function () { sendAll({ type: "focus" }); });
   document.addEventListener("mousedown", function () { sendAll({ type: "focus" }); });
 

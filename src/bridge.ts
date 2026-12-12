@@ -2,20 +2,16 @@
 //
 // - Starts lazily on the first command and listens on 127.0.0.1 only.
 // - The plugin connects to us (it retries every 2s while open).
-// - A plugin must be paired once: it shows a short code, the user tells Claude,
-//   Claude calls pair(code) and the plugin stores a token. Web pages can't see
-//   that code, so they can never drive Figma through this port.
+// - The local installation key authenticates and encrypts the channel.
+// - The plugin shows a short confirmation code before accepting its first command.
 // - Several Figma files can be connected at once; commands go to the active one.
 
 import { WebSocketServer, WebSocket } from "ws";
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { randomBytes, randomUUID, timingSafeEqual, webcrypto } from "node:crypto";
+import { createChannel } from "../plugin/channel.js";
+import { loadLocalKey, pairingToken } from "./local-key.js";
 
 export const PORTS = [3055, 3056, 3057, 3058];
-const CONFIG_DIR = join(homedir(), ".frame-bridge");
-const SECRET_FILE = join(CONFIG_DIR, "secret.json");
 const ALLOWED_ORIGINS = new Set(["null", "https://www.figma.com", "https://figma.com"]);
 
 export type FileInfo = { name: string; key: string | null; editorType: string; page?: string };
@@ -24,6 +20,7 @@ type Conn = {
   id: string;
   ws: WebSocket;
   file: FileInfo;
+  send: (message: unknown) => Promise<void>;
   paired: boolean;
   pairCode: string | null;
   connectedAt: number;
@@ -31,6 +28,7 @@ type Conn = {
 };
 
 type Pending = {
+  connId: string;
   resolve: (v: any) => void;
   reject: (e: Error) => void;
   timer: NodeJS.Timeout;
@@ -42,7 +40,8 @@ const log = (msg: string) => process.stderr.write(`[frame-bridge] ${msg}\n`);
 class Bridge {
   private wss: WebSocketServer | null = null;
   private starting: Promise<void> | null = null;
-  private secret: string | null = null;
+  private key = loadLocalKey();
+  private secret = pairingToken(this.key);
   private conns = new Map<string, Conn>();
   private pending = new Map<string, Pending>();
   private activeId: string | null = null;
@@ -56,22 +55,10 @@ class Bridge {
     return this.starting;
   }
 
-  private async loadSecret() {
-    if (this.secret) return;
-    try {
-      this.secret = JSON.parse(await readFile(SECRET_FILE, "utf8")).secret;
-    } catch {
-      this.secret = randomBytes(32).toString("hex");
-      await mkdir(CONFIG_DIR, { recursive: true });
-      await writeFile(SECRET_FILE, JSON.stringify({ secret: this.secret }), { mode: 0o600 });
-    }
-  }
-
   private async doStart() {
-    await this.loadSecret();
     for (const port of PORTS) {
       const ok = await new Promise<boolean>((res) => {
-        const wss = new WebSocketServer({ host: "127.0.0.1", port, maxPayload: 128 * 1024 * 1024 });
+        const wss = new WebSocketServer({ host: "127.0.0.1", port, maxPayload: 128 * 1024 * 1024 + 16 });
         wss.once("listening", () => { this.wss = wss; this.port = port; res(true); });
         wss.once("error", () => { try { wss.close(); } catch {} res(false); });
       });
@@ -84,6 +71,7 @@ class Bridge {
 
   // ---------- connections ----------
   private onConnection(ws: WebSocket, origin: string | undefined) {
+    ws.on("error", () => ws.terminate());
     if (origin !== undefined && !ALLOWED_ORIGINS.has(origin)) {
       this.rejected.push(`${new Date().toISOString()} origin ${origin}`);
       this.rejected = this.rejected.slice(-10);
@@ -91,25 +79,51 @@ class Bridge {
       return;
     }
     const id = randomUUID();
+    const serverNonce = randomBytes(16);
     let conn: Conn | null = null;
-    const helloTimer = setTimeout(() => { if (!conn) ws.close(4001, "no hello"); }, 10000);
+    let channel: Awaited<ReturnType<typeof createChannel>> | null = null;
+    let incoming = Promise.resolve();
+    let outgoing = Promise.resolve();
+    const helloTimer = setTimeout(() => { if (!conn) ws.terminate(); }, 10000);
+    const send = (message: unknown) => {
+      outgoing = outgoing.then(async () => {
+        const payload = await channel!.seal(message);
+        await new Promise<void>((resolve, reject) => {
+          ws.send(payload, (error) => { if (error) reject(error); else resolve(); });
+        });
+      });
+      return outgoing;
+    };
+    ws.send(serverNonce, (error) => { if (error) ws.terminate(); });
 
-    ws.on("message", (raw) => {
-      let msg: any;
-      try { msg = JSON.parse(String(raw)); } catch { return; }
+    ws.on("message", (raw, binary) => {
+      incoming = incoming.then(async () => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        if (!binary || !Buffer.isBuffer(raw)) throw new Error("Invalid Frame Bridge message");
+        if (!channel) {
+          channel = await createChannel(this.key, serverNonce, raw, true, webcrypto as typeof globalThis.crypto);
+          await send({ type: "ready" });
+          return;
+        }
+        const msg = await channel.open(raw);
+        if (msg === null || typeof msg !== "object" || Array.isArray(msg)) return;
+        await handleMessage(msg);
+      }).catch(() => { ws.terminate(); });
+    });
 
+    const handleMessage = async (msg: any) => {
       if (msg.type === "hello" && !conn) {
         clearTimeout(helloTimer);
         const paired = !!msg.token && this.tokenOk(msg.token);
         conn = {
-          id, ws, paired,
+          id, ws, send, paired,
           file: { name: String(msg.file?.name ?? "Untitled"), key: msg.file?.key ?? null, editorType: String(msg.file?.editorType ?? "figma"), page: msg.file?.page },
           pairCode: paired ? null : (typeof msg.pairCode === "string" ? msg.pairCode.toUpperCase() : null),
           connectedAt: Date.now(), lastActive: Date.now(),
         };
         this.conns.set(id, conn);
         if (!paired) this.trimUnpaired();
-        ws.send(JSON.stringify({ type: "welcome", paired }));
+        await send({ type: "welcome", paired });
         if (paired && (!this.activeId || !this.conns.get(this.activeId)?.paired)) this.activeId = id;
         log(`${paired ? "paired" : "unpaired"} plugin connected: ${conn.file.name}`);
         return;
@@ -127,7 +141,7 @@ class Bridge {
       if (!conn.paired) return; // unpaired clients can't answer anything
 
       const p = msg.id ? this.pending.get(msg.id) : undefined;
-      if (!p) return;
+      if (!p || p.connId !== id) return;
       if (msg.type === "progress") {
         clearTimeout(p.timer);
         p.timer = setTimeout(() => this.fail(msg.id, new Error("Figma stopped responding")), p.timeoutMs);
@@ -140,11 +154,14 @@ class Bridge {
         if (msg.ok) p.resolve(msg.result);
         else p.reject(new Error(msg.error || "Figma reported an error"));
       }
-    });
+    };
 
     ws.on("close", () => {
       clearTimeout(helloTimer);
       this.conns.delete(id);
+      for (const [pendingId, pending] of this.pending) {
+        if (pending.connId === id) this.fail(pendingId, new Error("Figma disconnected"));
+      }
       if (this.activeId === id) {
         const next = [...this.conns.values()].filter((c) => c.paired).sort((a, b) => b.lastActive - a.lastActive)[0];
         this.activeId = next ? next.id : null;
@@ -162,7 +179,7 @@ class Bridge {
 
   private tokenOk(token: string) {
     const a = Buffer.from(String(token));
-    const b = Buffer.from(this.secret!);
+    const b = Buffer.from(this.secret);
     return a.length === b.length && timingSafeEqual(a, b);
   }
 
@@ -178,11 +195,15 @@ class Bridge {
   async pair(code: string) {
     await this.start();
     const want = code.replace(/\s+/g, "").toUpperCase();
-    const conn = [...this.conns.values()].find((c) => !c.paired && c.pairCode && c.pairCode.replace(/-/g, "") === want.replace(/-/g, ""));
+    this.trimUnpaired();
+    const matches = [...this.conns.values()].filter((c) => !c.paired && c.ws.readyState === WebSocket.OPEN &&
+      c.pairCode && c.pairCode.replace(/-/g, "") === want.replace(/-/g, ""));
+    if (matches.length > 1) throw new Error("Several plugins show that code. Reopen the target plugin for a fresh code.");
+    const [conn] = matches;
     if (!conn) throw new Error("No open plugin is showing that code. Check the code in the Figma plugin window.");
     conn.paired = true;
     conn.pairCode = null;
-    conn.ws.send(JSON.stringify({ type: "paired", token: this.secret }));
+    await conn.send({ type: "paired", token: this.secret });
     this.activeId = conn.id;
     return conn.file;
   }
@@ -224,8 +245,11 @@ class Bridge {
     const id = randomUUID();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => this.fail(id, new Error(`Figma didn't answer "${cmd}" within ${Math.round(timeoutMs / 1000)}s`)), timeoutMs);
-      this.pending.set(id, { resolve, reject, timer, timeoutMs });
-      conn.ws.send(JSON.stringify({ type: "cmd", id, cmd, params }), (err) => { if (err) this.fail(id, err); });
+      this.pending.set(id, { connId: conn.id, resolve, reject, timer, timeoutMs });
+      conn.send({ type: "cmd", id, cmd, params }).catch((error) => {
+        this.fail(id, error);
+        conn.ws.terminate();
+      });
     });
   }
 }
